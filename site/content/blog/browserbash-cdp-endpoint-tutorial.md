@@ -5,9 +5,9 @@ date: 2026-01-27
 category: tutorial
 ---
 
-By the end of this tutorial you will be able to point BrowserBash at a Chrome you already have running and let the AI agent drive it — no fresh browser launch, no profile shuffling. The trick is a `browserbash cdp endpoint`: you give the CLI a Chrome DevTools Protocol WebSocket URL with `--provider cdp --cdp-endpoint ws://...`, and the agent attaches to that exact browser instead of spawning its own. We will do this two ways — against a headless Chrome running in Docker, and against a browser that Playwright started and is holding open — and you will run a real plain-English objective through both.
+By the end of this tutorial you will be able to point BrowserBash at a Chrome you already have running and let the AI agent drive it — no fresh browser launch, no profile shuffling. The trick is a `browserbash cdp endpoint`: you give the CLI a Chrome DevTools Protocol WebSocket URL with `--provider cdp --cdp-endpoint ws://...`, and the agent attaches to that exact browser instead of spawning its own. We will do this two ways — against a headless Chrome running in Docker, and against a Chrome with a CDP endpoint that Playwright seeds before attaching — and you will run a real plain-English objective through both.
 
-[BrowserBash](https://browserbash.com) is a free, open-source (Apache-2.0) natural-language browser automation CLI from The Testing Academy. You write a sentence describing what should happen; an AI agent reads the live page and drives a real Chromium browser step by step, then returns a verdict plus any values it extracted. CDP attach mode is the bridge between that agent and *your* infrastructure — a container in CI, a remote debugging Chrome, or a browser a Playwright script is already managing. I am going to treat this like a pairing session: we get a local flow working first so the wording is solid, then attach it to a containerized browser, then hand it a Playwright-managed page. Every command here is real and runnable against BrowserBash 1.3.1.
+[BrowserBash](https://browserbash.com) is a free, open-source (Apache-2.0) natural-language browser automation CLI from The Testing Academy. You write a sentence describing what should happen; an AI agent reads the live page and drives a real Chromium browser step by step, then returns a verdict plus any values it extracted. CDP attach mode is the bridge between that agent and *your* infrastructure — a container in CI, a remote debugging Chrome, or a browser a Playwright script is already managing. I am going to treat this like a pairing session: we get a local flow working first so the wording is solid, then attach it to a containerized browser, then hand it a Playwright-managed page. The CDP provider connection behavior in Step 4 was checked with BrowserBash 1.5.1; a full natural-language run also needs a configured model.
 
 ## What you'll need
 
@@ -44,7 +44,7 @@ That is what `--provider cdp` is for. Here is the flag surface we will use.
 | Flag | Value | What it does |
 | --- | --- | --- |
 | `--provider cdp` | — | Attach to an existing DevTools endpoint instead of launching a browser. |
-| `--cdp-endpoint <ws-url>` | `ws://host:port/...` | The CDP WebSocket the agent connects to. Required with `--provider cdp`. |
+| `--cdp-endpoint <ws-url>` | `ws://host:port/...` or `wss://...` | The CDP WebSocket the agent connects to. Required with `--provider cdp`. |
 | `--engine` | `stagehand` / `builtin` | Who interprets the English. `stagehand` is the default; `builtin` is the in-repo Anthropic tool-use loop. |
 | `--model` | e.g. `ollama/qwen3` | Pin the LLM. Omit to let `auto` resolve it. |
 | `--headless` | — | Run without a visible window (useful for the local warm-up; moot for an already-headless attached browser). |
@@ -73,7 +73,7 @@ Once the local run is green, you know the sentence is good. Now we only have to 
 - `http://localhost:9222/json/version` — a JSON document you can `curl` to discover the browser.
 - `ws://localhost:9222/devtools/browser/<id>` — the actual WebSocket BrowserBash attaches to.
 
-The HTTP endpoint is how you *find* the WebSocket. The `webSocketDebuggerUrl` field in that JSON is exactly what you pass to `--cdp-endpoint`. Keep this mental model: HTTP to discover, `ws://` to attach. We use it in both of the next steps.
+The HTTP endpoint is how you *find* the WebSocket. The `webSocketDebuggerUrl` field in that JSON is exactly what you pass to `--cdp-endpoint`. Keep this mental model: HTTP to discover, the browser-level CDP WebSocket to attach. A hosted provider may already supply the complete authenticated `wss://` URL, so no local discovery is needed. Pass it unchanged, including its path and query, and keep it out of logs and source control. The [Cloudbrowser connection guide](https://cloudbrowser.tv/docs/connections) is an example of a provider-issued browser-level CDP connection tested with the builtin adapter. The browser owner is responsible for starting, stopping, and revoking access.
 
 ## Step 3 — Attach to headless Chrome in Docker
 
@@ -140,49 +140,50 @@ docker rm -f bb-chrome
 
 ## Step 4 — Attach to a Playwright-managed browser
 
-The second big use case: a Playwright script already launched a browser, did some setup — logged in, set cookies, navigated deep into an app — and you want the agent to take over *that* live session. Playwright can expose its browser over CDP, and BrowserBash attaches to it the same way.
+The second big use case is a browser you prepared with Playwright and want BrowserBash to join. Start Chrome with an actual CDP endpoint, then attach both clients to it. Playwright's [BrowserServer.wsEndpoint()](https://playwright.dev/docs/api/class-browserserver#browser-server-ws-endpoint) from `chromium.launchServer()` speaks the Playwright protocol, not CDP; it cannot be passed to BrowserBash's CDP provider.
 
-### 4.1 — Launch a browser server from Playwright
+### 4.1 — Start Chrome with a private debugging port
 
-Create a tiny script that starts Chromium as a server and prints its WebSocket endpoint. Save it as `cdp-server.mjs`:
+In a terminal with Playwright installed and its Chromium browser already downloaded, find the executable and start a disposable Chrome profile on a free loopback port (9222 in this example):
 
 ```bash
-cat > cdp-server.mjs <<'EOF'
+CHROME="$(node --input-type=module -e "import { chromium } from 'playwright'; console.log(chromium.executablePath())")"
+PROFILE="$(mktemp -d)"
+"$CHROME" --headless=new --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port=9222 --user-data-dir="$PROFILE" about:blank
+```
+
+Keep this terminal open. Do not expose the debugging port publicly or use your personal Chrome profile for the fixture.
+
+### 4.2 — Seed the browser and then attach BrowserBash
+
+In a second terminal, prepare a harmless fixture using Playwright's [BrowserType.connectOverCDP()](https://playwright.dev/docs/api/class-browsertype#browser-type-connect-over-cdp):
+
+```bash
+node --input-type=module <<'JS'
 import { chromium } from 'playwright';
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
+const context = browser.contexts()[0];
+const page = context.pages()[0] ?? await context.newPage();
+await page.goto('data:text/html,' + encodeURIComponent('<h1>Verified browser fixture</h1>'));
+await browser.close(); // Disconnect this client; the Chrome process stays running.
+JS
 
-const server = await chromium.launchServer({ headless: true });
-console.log('CDP endpoint:', server.wsEndpoint());
-// Keep the process alive so the browser stays up for BrowserBash to attach.
-process.on('SIGINT', async () => { await server.close(); process.exit(0); });
-EOF
-```
-
-Run it (you need Playwright installed in this directory — `npm i playwright` if you do not have it):
-
-```bash
-node cdp-server.mjs
-```
-
-It prints something like `CDP endpoint: ws://127.0.0.1:51234/abc123...` and then *stays running*. Leave this terminal open — that browser lives only as long as the process does. Copy the printed `ws://` URL.
-
-### 4.2 — Attach the agent to the Playwright browser
-
-In a **second terminal**, hand that endpoint to BrowserBash:
-
-```bash
-browserbash run "Go to https://browserbash.com/pricing and tell me whether the page mentions a free tier. Quote the exact text you base that on." \
+CDP_WS=$(curl -fsS http://127.0.0.1:9222/json/version | node -e "let s='';process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>console.log(JSON.parse(s).webSocketDebuggerUrl))")
+browserbash run "Verify that the current page displays the heading Verified browser fixture." \
   --provider cdp \
-  --cdp-endpoint "ws://127.0.0.1:51234/abc123..." \
-  --model ollama/qwen3
+  --cdp-endpoint "$CDP_WS" \
+  --engine builtin \
+  --model "$BROWSERBASH_ANTHROPIC_MODEL"
 ```
 
-Swap in the real URL your script printed. What you should see: the agent attaches to the Playwright-managed Chromium, runs your objective, and returns a verdict with the quoted text it relied on. Because the browser was started by Playwright, anything Playwright did before you attached — cookies, storage, an open authenticated page — is right there for the agent to use. That is the superpower of this mode: Playwright handles deterministic setup, BrowserBash handles the fuzzy "now go verify the thing" part in plain English.
+For this builtin-engine example, set `BROWSERBASH_ANTHROPIC_MODEL` to a supported Anthropic model and configure the Anthropic API key beforehand. The earlier local-engine warm-up can still use Ollama. For the default context with no new-context options, the builtin CDP provider reuses the existing first page when one is available. Requests for a new viewport or storage-state file may instead create a fresh context; do not assume those runs inherit the prepared tab. A hosted browser uses the same connection principle with the provider's complete CDP URL, not the URL from `launchServer()`.
 
-When you are finished, go back to the first terminal and press `Ctrl+C` to close the Playwright server cleanly.
+When finished, stop the Chrome process in the first terminal with `Ctrl+C`, then remove only the disposable profile directory you created.
 
 ### 4.3 — A note on the two engines
 
-The interpreter that turns your sentence into browser actions is the **engine**, and it is independent of the provider. The default `stagehand` engine (MIT, by Browserbase) gives you self-healing act/extract/observe primitives and works well for most attach flows. The `builtin` engine is an in-repo Anthropic tool-use loop driving Playwright; it is what gives you the Playwright trace under `--record`. Both attach over CDP identically — pick with `--engine stagehand` or `--engine builtin`. For the Playwright-managed case, `builtin` often feels natural since you are already in Playwright's world, but either works.
+The interpreter that turns your sentence into browser actions is the **engine**, and it is independent of the provider. The default `stagehand` engine (MIT, by Browserbase) gives you self-healing act/extract/observe primitives and works well for most attach flows. The `builtin` engine is an in-repo Anthropic tool-use loop driving Playwright; it is what gives you the Playwright trace under `--record`. Both can use a CDP endpoint — pick with `--engine stagehand` or `--engine builtin`. Their page/context selection behavior may differ. For the Playwright-managed case, `builtin` often feels natural since you are already in Playwright's world, but either works.
 
 ## Step 5 — Wire an attached run into CI with NDJSON
 
@@ -203,7 +204,7 @@ Real failures you will hit, and how to clear them.
 
 **The run hangs forever after "connecting".** Almost always a host mismatch in the WebSocket URL. Chrome reports the host *it* believes it is on, which inside Docker can be a container hostname your machine cannot resolve. Re-read the `webSocketDebuggerUrl`, and if the host is not reachable from where you run `browserbash`, rewrite it to `localhost` (or the host where you published the port). Confirm reachability first with `curl -s http://localhost:9222/json/version`.
 
-**`connection refused` on the endpoint.** The browser is not actually listening where you think. For Docker, check the port mapping (`docker ps` should show `0.0.0.0:9222->3000/tcp` or similar) and that Chrome bound to `0.0.0.0`, not loopback, inside the container. For the Playwright case, make sure the `cdp-server.mjs` process is still running — if you closed that terminal, the browser is gone and there is nothing to attach to.
+**`connection refused` on the endpoint.** The browser is not actually listening where you think. For Docker, check the port mapping (`docker ps` should show `0.0.0.0:9222->3000/tcp` or similar) and that Chrome bound to `0.0.0.0`, not loopback, inside the container. For the Playwright-seeded case, make sure the Chrome process in Step 4.1 is still running — if you closed that terminal, the browser is gone and there is nothing to attach to.
 
 **The agent flakes on a multi-step objective.** This is the model, not CDP. Very small local models (8B and under) lose the thread on long flows — they navigate fine and then forget what they were verifying. Move to a mid-size local model (Qwen3 or a Llama 3.3 70B-class model) or a capable hosted model with `--model claude-opus-4-8`. Re-run the warm-up from Step 1 to confirm the model can carry the flow before blaming the attach.
 
@@ -235,7 +236,7 @@ Start Chrome with remote debugging on a port, then request `http://localhost:922
 
 ### Can BrowserBash attach to a browser Playwright already launched?
 
-Yes. Use Playwright's `chromium.launchServer()` and print `server.wsEndpoint()`, then pass that URL to BrowserBash with `--provider cdp --cdp-endpoint`. The agent joins the live session, so any cookies, storage, or authenticated state Playwright set up beforehand is available. This lets Playwright handle deterministic setup while the agent handles plain-English verification.
+Yes, if Chrome exposes an actual browser-level CDP endpoint. Start Chrome with a private remote-debugging port or use a hosted CDP URL, seed it using `chromium.connectOverCDP()`, and pass the CDP URL to BrowserBash. Do not use `chromium.launchServer().wsEndpoint()`: that is a different protocol. The builtin provider reuses an existing default-context page unless options require a fresh context.
 
 ### Does CDP mode change which AI model or engine I use?
 
